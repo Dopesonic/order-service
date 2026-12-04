@@ -70,6 +70,23 @@ func (r *repoPg) Update(ctx context.Context, order entity.Order) error {
 	return nil
 }
 
+func (r *repoPg) UpdateDeliveryPrice(ctx context.Context, guid uuid.UUID, deliveryPrice int64) (bool, error) {
+	result := r.conn.GetDB(ctx).
+		WithContext(ctx).
+		Model(&entity.Order{}).
+		Where("guid = ? AND status = ?", guid, "pending").
+		Updates(map[string]any{
+			"delivery_price": deliveryPrice,
+			"status":         entity.OrderStatusDeliveryCalculated,
+		})
+	if result.Error != nil {
+		return false, result.Error
+	}
+
+	applied := result.RowsAffected > 0
+	return applied, nil
+}
+
 func (r *repoPg) Delete(ctx context.Context, guid uuid.UUID) error {
 	result := r.conn.GetDB(ctx).
 		WithContext(ctx).

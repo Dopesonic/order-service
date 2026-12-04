@@ -20,11 +20,14 @@ import (
 	"github.com/Dopesonic/order-service/internal/app/config"
 	"github.com/Dopesonic/order-service/internal/app/constant"
 	"github.com/Dopesonic/order-service/internal/app/entity"
+	ehandler "github.com/Dopesonic/order-service/internal/app/handler/event"
+	eorder "github.com/Dopesonic/order-service/internal/app/handler/event/order"
 	rhandler "github.com/Dopesonic/order-service/internal/app/handler/http"
 	rhealth "github.com/Dopesonic/order-service/internal/app/handler/http/health"
 	horder "github.com/Dopesonic/order-service/internal/app/handler/http/order"
 	"github.com/Dopesonic/order-service/internal/app/monitor/metric"
 	"github.com/Dopesonic/order-service/internal/app/processor"
+	eprocessor "github.com/Dopesonic/order-service/internal/app/processor/event"
 	rprocessor "github.com/Dopesonic/order-service/internal/app/processor/http"
 	mmonitor "github.com/Dopesonic/order-service/internal/app/processor/monitor"
 	"github.com/Dopesonic/order-service/internal/app/repository"
@@ -50,15 +53,21 @@ type Builder struct {
 
 	orderRepo repository.Order
 
-	orderService service.Order
+	orderService    service.Order
+	deliveryService service.OrderDelivery
 
 	healthHandler   rhandler.Health
 	orderHandler    rhandler.Order
+	deliveryHandler ehandler.OrderDelivery
+
 	catalogV1Client ccatalog.Client
 	catalogGrpcConn *grpc.ClientConn
-	kafkaClient     *broker.KafkaClient
-	busOrderCreated broker.Bus[entity.EventOrderCreated]
-	processors      []processor.Processor
+
+	kafkaClient                *broker.KafkaClient
+	busOrderCreated            broker.Bus[entity.EventOrderCreated]
+	busOrderDeliveryCalculated broker.Bus[entity.EventOrderDeliveryCalculated]
+
+	processors []processor.Processor
 }
 
 func NewBuilder(cCtx *cli.Context) *Builder {
@@ -144,6 +153,12 @@ func (b *Builder) BuildServiceOrder() {
 	}, b.orderRepo, b.catalogV1Client, b.busOrderCreated)
 }
 
+func (b *Builder) BuildServiceOrderDelivery() {
+	b.exec(func(b *Builder) {
+		b.deliveryService = sorder.NewDeliveryService(b.orderRepo)
+	}, b.orderRepo)
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 ///// HANDLERS /////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////
@@ -152,6 +167,12 @@ func (b *Builder) BuildHandlerOrder() {
 	b.exec(func(b *Builder) {
 		b.orderHandler = horder.NewHandler(b.orderService)
 	}, b.orderService)
+}
+
+func (b *Builder) BuildHandlerOrderDelivery() {
+	b.exec(func(b *Builder) {
+		b.deliveryHandler = eorder.NewHandler(b.deliveryService)
+	}, b.deliveryService)
 }
 
 ////////////////////////////////////////////////////////////////////////////
@@ -225,6 +246,26 @@ func (b *Builder) BuildMonitorOpenTelemetry() {
 	})
 }
 
+func (b *Builder) BuildProcOrderDelivery() {
+	b.exec(func(b *Builder) {
+		proc := eprocessor.NewOrderDeliveryEventsCatcher(b.deliveryHandler, b.busOrderDeliveryCalculated)
+
+		b.processors = append(b.processors, proc)
+	}, b.deliveryHandler, b.busOrderDeliveryCalculated)
+}
+
+func (b *Builder) BuildProcHttpHealthOnly() {
+	b.exec(func(b *Builder) {
+		proc := rprocessor.NewHTTP(
+			b.otelServiceName,
+			b.healthHandler,
+			nil,
+			b.cfg.Processor.WebServer,
+		)
+		b.processors = append(b.processors, proc)
+	}, b.healthHandler)
+}
+
 ////////////////////////////////////////////////////////////////////////////
 ///// BROKER ///////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////
@@ -245,29 +286,59 @@ func (b *Builder) BuildBrokerKafka() {
 
 		b.kafkaClient = client
 
-		topic := cfg.ModelOrder.Created.Topic
-
-		group := broker.Coalesce(cfg.ModelOrder.Created.ConsumerGroup, cfg.ConsumerGroup)
-
-		bus, err := broker.NewBus[entity.EventOrderCreated](
-			client,
-			codec.NewCodecJson[entity.EventOrderCreated](),
-			topic,
-			group,
-		)
-		if err != nil {
-			_ = client.Close()
-			b.err = fmt.Errorf("init broker kafka bus: %w", err)
-			return
-		}
-
-		b.busOrderCreated = bus
-
 		shutdown := processor.ProcessorFunc(func(ctx context.Context, wg *sync.WaitGroup) {
 			processor.WatchForShutdown(ctx, wg, processor.CloserFunc(client.Close))
 		})
 		b.processors = append(b.processors, shutdown)
 	})
+}
+
+func (b *Builder) BuildBusOrderCreated() {
+	b.exec(func(b *Builder) {
+		cfg := b.cfg.Broker.Kafka
+
+		topic := cfg.ModelOrder.Created.Topic
+
+		group := broker.Coalesce(cfg.ModelOrder.Created.ConsumerGroup, cfg.ConsumerGroup)
+
+		bus, err := broker.NewBus[entity.EventOrderCreated](
+			b.kafkaClient,
+			codec.NewCodecJson[entity.EventOrderCreated](),
+			topic,
+			group,
+		)
+		if err != nil {
+			_ = b.kafkaClient.Close()
+			b.err = fmt.Errorf("init broker kafka bus: %w", err)
+			return
+		}
+
+		b.busOrderCreated = bus
+	}, b.kafkaClient)
+}
+
+func (b *Builder) BuildBusOrderDeliveryCalculated() {
+	b.exec(func(b *Builder) {
+		cfg := b.cfg.Broker.Kafka
+
+		topic := cfg.ModelOrder.DeliveryCalculated.Topic
+
+		group := broker.Coalesce(cfg.ModelOrder.DeliveryCalculated.ConsumerGroup, cfg.ConsumerGroup)
+
+		bus, err := broker.NewBus[entity.EventOrderDeliveryCalculated](
+			b.kafkaClient,
+			codec.NewCodecJson[entity.EventOrderDeliveryCalculated](),
+			topic,
+			group,
+		)
+		if err != nil {
+			_ = b.kafkaClient.Close()
+			b.err = fmt.Errorf("init broker kafka bus: %w", err)
+			return
+		}
+
+		b.busOrderDeliveryCalculated = bus
+	}, b.kafkaClient)
 }
 
 ////////////////////////////////////////////////////////////////////////////
